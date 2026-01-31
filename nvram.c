@@ -47,7 +47,7 @@ static FILE *defaults_list_fp = NULL;
 // TODO: 由于libnvram-faker库是分开加载的，因此每个不同程序的llm_timeout_count是独立的，因此是否可以通过本地文件的方式来共享llm_timeout_count
 // 连续LLM超时计数
 static int llm_timeout_count = 0;
-#define MAX_LLM_TIMEOUT_COUNT 3
+#define MAX_LLM_TIMEOUT_COUNT 5
 
 static int sem_get() {
     int key, semid = 0;
@@ -429,7 +429,7 @@ char * read_key(const char *key, const char *func_name, int enable_llm)
     }
 }
 
-char *nvram_get(const char *key, const char *func_name, int enable_llm) {
+char *nvram_get_internal(const char *key, const char *func_name, int enable_llm) {
 // Some routers pass the key as the second argument, instead of the first.
 // We attempt to fix this directly in assembly for MIPS if the key is NULL.
 #if defined(mips)
@@ -444,13 +444,17 @@ char *nvram_get(const char *key, const char *func_name, int enable_llm) {
         return read_key(key, func_name, enable_llm);
 }
 
+char *nvram_get(const char *key) {
+    return nvram_get_internal(key, "nvram_get", 1);
+}
+
 char *nvram_safe_get(const char *key, const char *func_name) {
-    char* ret = nvram_get(key, func_name, 1);
+    char* ret = nvram_get_internal(key, func_name, 1);
     return ret ? ret : strdup("");
 }
 
 char *nvram_default_get(const char *key, const char *val) {
-    char *ret = nvram_get(key, "nvram_default_get", 0);
+    char *ret = nvram_get_internal(key, "nvram_default_get", 0);
 
     if (ret) {
         return ret;
@@ -468,7 +472,7 @@ int nvram_get_buf(const char *key, char *buf, size_t sz, const char *func_name) 
     if (!buf || !sz) {
         return E_FAILURE;
     }
-    val = nvram_get(key, func_name, 1);
+    val = nvram_get_internal(key, func_name, 1);
     if (!val) {
         return E_FAILURE;
     }
@@ -482,7 +486,7 @@ int nvram_get_int(const char *key, const char *func_name) {
         return E_FAILURE;
     }
 
-    const char *ret = nvram_get(key, func_name, 1);
+    const char *ret = nvram_get_internal(key, func_name, 1);
     if (!ret) {
         return E_FAILURE;
     }

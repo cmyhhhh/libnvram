@@ -31,8 +31,9 @@ int nvram_commit(void);
 
 // Given a key, gets the corresponding NVRAM value. If key is non-existent, returns NULL.
 // Will dynamically allocate memory, so the user should call free().
-// On MIPS, will use $a1 as key if $a0 is NULL.
-char *nvram_get(const char *key, const char *func_name, int enable_llm);
+char *nvram_get(const char *key);
+// Internal version of nvram_get with additional parameters for function name and LLM enable flag
+char *nvram_get_internal(const char *key, const char *func_name, int enable_llm);
 // Given a key, gets the corresponding NVRAM value. If key is non-existent, returns "".
 // Will dynamically allocate memory.
 char *nvram_safe_get(const char *key, const char *func_name);

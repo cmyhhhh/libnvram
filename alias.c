@@ -14,7 +14,7 @@ int false() {
 int nvram_load(void) __attribute__ ((alias ("nvram_init")));
 int nvram_loaddefault(void) __attribute__ ((alias ("nvram_set_default")));
 char *_nvram_get(const char *key){
-    return nvram_get(key, "_nvram_get", 1);
+    return nvram_get_internal(key, "_nvram_get", 1);
 }
 int nvram_get_state(const char *key) {
     return nvram_get_int(key, "nvram_get_state");
@@ -89,7 +89,7 @@ char *nvram_nget(const char *fmt, ...) {
     vsnprintf(temp, BUFFER_SIZE, fmt, va);
     va_end(va);
 
-    return nvram_get(temp, "nvram_nget", 1);
+    return nvram_get_internal(temp, "nvram_nget", 1);
 }
 
 int nvram_nset(const char *val, const char *fmt, ...) {
@@ -127,7 +127,7 @@ int get_default_mac() __attribute__ ((alias ("true")));
 /* D-Link */
 
 char *artblock_get(const char *key){
-    return nvram_get(key, "artblock_get", 1);
+    return nvram_get_internal(key, "artblock_get", 1);
 }
 char *artblock_fast_get(const char *key){
     return nvram_safe_get(key, "artblock_fast_get");
@@ -184,7 +184,7 @@ int apmib_get(const int key, void *buf) {
     char *endptr;
 
     snprintf(temp, BUFFER_SIZE, "%d", key);
-    res = nvram_get(temp, "apmib_get", 1);
+    res = nvram_get_internal(temp, "apmib_get", 1);
 
     if (!res) return 0;
     if (*res == '\0'){
@@ -230,7 +230,7 @@ int apmib_getDef(const int key, void *buf){
     char *endptr;
 
     snprintf(temp, BUFFER_SIZE, "%d", key);
-    res = nvram_get(temp, "apmib_getDef", 1);
+    res = nvram_get_internal(temp, "apmib_getDef", 1);
 
     if (!res) return 0;
 
@@ -386,7 +386,7 @@ int WAN_ith_CONFIG_SET_AS_INT(const int val, const char *fmt, ...) __attribute__
 
 int acos_nvram_init(void) __attribute__ ((alias ("nvram_init")));
 char *acos_nvram_get(const char *key){
-    return nvram_get(key, "acos_nvram_get", 1);
+    return nvram_get_internal(key, "acos_nvram_get", 1);
 }
 int acos_nvram_read (const char *key, char *buf, size_t sz){
     return nvram_get_buf(key, buf, sz, "acos_nvram_read");
@@ -398,10 +398,10 @@ int acos_nvram_commit(void) __attribute__ ((alias ("nvram_commit")));
 
 int acosNvramConfig_init(char *mount) __attribute__ ((alias ("nvram_init")));
 char *acosNvramConfig_exist(const char *key){
-    return nvram_get(key, "acosNvramConfig_exist", 1);
+    return nvram_get_internal(key, "acosNvramConfig_exist", 1);
 }
 char *acosNvramConfig_get(const char *key){
-    return nvram_get(key, "acosNvramConfig_get", 1);
+    return nvram_get_internal(key, "acosNvramConfig_get", 1);
 }
 int acosNvramConfig_read(const char *key, char *buf, size_t sz){
     return nvram_get_buf(key, buf, sz, "acosNvramConfig_read");
@@ -435,7 +435,7 @@ int nvram_getall_adv(int unk, char *buf, size_t len) {
 }
 
 char *nvram_get_adv(int unk, const char *key) {
-    return nvram_get(key, "nvram_get_adv", 1);
+    return nvram_get_internal(key, "nvram_get_adv", 1);
 }
 
 int nvram_set_adv(int unk, const char *key, const char *val) {
@@ -480,7 +480,7 @@ int envram_get_func(const char* key, char *buf){
 } 
 int envram_getf(const char* key, const char *fmt, ...) {
     va_list va;
-    char *val = nvram_get(key, "envram_getf", 1);
+    char *val = nvram_get_internal(key, "envram_getf", 1);
 
     if (!val) {
         return E_FAILURE;
@@ -495,7 +495,7 @@ int envram_getf(const char* key, const char *fmt, ...) {
 }
 int nvram_getf(const char* key, const char *fmt, ...){
     va_list va;
-    char *val = nvram_get(key, "nvram_getf", 1);
+    char *val = nvram_get_internal(key, "nvram_getf", 1);
 
     if (!val) {
         return E_FAILURE;
