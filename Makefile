@@ -10,10 +10,10 @@ SOURCES = nvram.c
 TARGET = libnvram.so
 
 # 编译选项
-CFLAGS = -O2 -fPIC -Wall -fno-stack-protector
-LDFLAGS = -shared -nostdlib
+CFLAGS = -O2 -fPIC -Wall -fno-stack-protector -std=c89
+LDFLAGS = -shared -nostdlib 
 
-# 动态编译器和输出目录规则
+# 编译器和输出目录规则
 define BUILD_RULE
 $(1)-$(2):
 	@mkdir -p output/$(1)-$(2)

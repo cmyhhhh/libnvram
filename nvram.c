@@ -7,12 +7,27 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ipc.h>
 #include <sys/mount.h>
-#include <sys/sem.h>
-#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+/* strdup declaration for systems that need it */
+#ifndef HAVE_STRDUP
+char *strdup(const char *s) {
+    size_t len = strlen(s) + 1;
+    char *dst = (char *)malloc(len);
+    if (dst) {
+        strcpy(dst, s);
+    }
+    return dst;
+}
+#define HAVE_STRDUP 1
+#endif
+
+/* Define PATH_MAX if not available */
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 #include "alias.h"
 #include "nvram.h"
@@ -29,156 +44,38 @@
 #undef PATH
 #undef NATIVE
 
-// https://lkml.org/lkml/2007/3/9/10
-#define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]) + sizeof(typeof(int[1 - 2 * !!__builtin_types_compatible_p(typeof(arr), typeof(&arr[0]))])) * 0)
+/* Simple ARRAY_SIZE macro that works in C99 */
+#define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
 
 #define PRINT_MSG(fmt, ...) do { if (DEBUG) { fprintf(stderr, "%s: "fmt, __FUNCTION__, ##__VA_ARGS__); } } while (0)
 
-/* Weak symbol definitions for library functions that may not be present */
-// 防止固件的lib库中没有ftok函数，IPC可能会被裁剪掉
-__typeof__(ftok) __attribute__((weak)) ftok;
+/* 声明dump_key函数 */
+void dump_key(const char *key);
+
+/* 声明nvram_clear_defaults函数 */
+int nvram_clear_defaults(void);
+
+/* 实现dump_key函数 */
+void dump_key(const char *key)
+{
+    FILE *fp;
+
+    fp = fopen("/MISSING_NVRAMS", "a+");
+    if ( fp )
+    {
+        fprintf(fp, "%s\n", key);
+        fclose(fp);
+    }
+}
 
 /* Global variables */
 static int init = 0;
 static char temp[BUFFER_SIZE];
-// 全局标志，用于控制是否记录默认键
+/* 全局标志，用于控制是否记录默认键 */
 static int recording_defaults = 0;
 static FILE *defaults_list_fp = NULL;
-// TODO: 由于libnvram-faker库是分开加载的，因此每个不同程序的llm_timeout_count是独立的，因此是否可以通过本地文件的方式来共享llm_timeout_count
-// 连续LLM超时计数
-static int llm_timeout_count = 0;
-#define MAX_LLM_TIMEOUT_COUNT 5
-
-static int sem_get() {
-    int key, semid = 0;
-    unsigned int timeout = 0;
-    struct semid_ds seminfo;
-    union semun {
-        int val;
-        struct semid_ds *buf;
-        unsigned short *array;
-        struct seminfo *__buf;
-    } semun;
-    struct sembuf sembuf = {
-        .sem_num = 0,
-        .sem_op = 1,
-        .sem_flg = 0,
-    };
-
-    // Generate key for semaphore based on the mount point
-    // 如果固件没有ftok函数，信号量机制失效，加锁和解锁操作都会失败并返回
-    // 但 NVRAM 操作仍能执行，只是失去了并发保护
-    if (!ftok || (key = ftok(MOUNT_POINT, IPC_KEY)) == -1) {
-        PRINT_MSG("%s\n", "Unable to get semaphore key!");
-        return -1;
-    }
-
-    PRINT_MSG("Key: %x\n", key);
-
-    // Get the semaphore using the key
-    if ((semid = semget(key, 1, IPC_CREAT | IPC_EXCL | 0666)) >= 0) {
-        semun.val = 1;
-        // Unlock the semaphore and set the sem_otime field
-        if (semop(semid, &sembuf, 1) == -1) {
-            PRINT_MSG("%s\n", "Unable to initialize semaphore!");
-            // Clean up semaphore
-            semctl(semid, 0, IPC_RMID);
-            semid = -1;
-        }
-    } else if (errno == EEXIST) {
-        // Get the semaphore in non-exclusive mode
-        if ((semid = semget(key, 1, 0)) < 0) {
-            PRINT_MSG("%s\n", "Unable to get semaphore non-exclusively!");
-            return semid;
-        }
-
-        semun.buf = &seminfo;
-        // Wait for the semaphore to be initialized
-        while (timeout++ < IPC_TIMEOUT) {
-            semctl(semid, 0, IPC_STAT, semun);
-
-            if (semun.buf && semun.buf->sem_otime != 0) {
-                break;
-            }
-
-            if (!(timeout % 100)) {
-                PRINT_MSG("Waiting for semaphore initialization (Key: %x, Semaphore: %x)...\n", key, semid);
-            }
-        }
-    }
-
-    return (timeout < IPC_TIMEOUT) ? semid : -1;
-}
-
-static void sem_lock() {
-    int semid;
-    struct sembuf sembuf = {
-        .sem_num = 0,
-        .sem_op = -1,
-        .sem_flg = SEM_UNDO,
-    };
-    struct mntent entry, *ent;
-    FILE *mnt = NULL;
-
-    // If not initialized, check for existing mount before triggering NVRAM init
-    if (!init) {
-        if ((mnt = setmntent("/proc/mounts", "r"))) {
-            while ((ent = getmntent_r(mnt, &entry, temp, BUFFER_SIZE))) {
-                if (!strncmp(ent->mnt_dir, MOUNT_POINT, sizeof(MOUNT_POINT) - 2)) {
-                    init = 1;
-                    PRINT_MSG("%s\n", "Already initialized!");
-                    endmntent(mnt);
-                    goto cont;
-                }
-            }
-            endmntent(mnt);
-        }
-
-        PRINT_MSG("%s\n", "Triggering NVRAM initialization!");
-        nvram_init();
-    }
-
-cont:
-    // Must get sempahore after NVRAM initialization, mounting will change ID
-    if ((semid = sem_get()) == -1) {
-        PRINT_MSG("%s\n", "Unable to get semaphore!");
-        return;
-    }
-
-//    PRINT_MSG("%s\n", "Locking semaphore...");
-
-    if (semop(semid, &sembuf, 1) == -1) {
-        PRINT_MSG("%s\n", "Unable to lock semaphore!");
-    }
-
-    return;
-}
-
-static void sem_unlock() {
-    int semid;
-    struct sembuf sembuf = {
-        .sem_num = 0,
-        .sem_op = 1,
-        .sem_flg = SEM_UNDO,
-    };
-
-    if ((semid = sem_get(NULL)) == -1) {
-        PRINT_MSG("%s\n", "Unable to get semaphore!");
-        return;
-    }
-
-//    PRINT_MSG("%s\n", "Unlocking semaphore...");
-
-    if (semop(semid, &sembuf, 1) == -1) {
-        PRINT_MSG("%s\n", "Unable to unlock semaphore!");
-    }
-
-    return;
-}
 
 int nvram_init(void) {
-    FILE *f;
-
     PRINT_MSG("%s\n", "Initializing NVRAM...");
 
     if (init) {
@@ -229,12 +126,12 @@ int nvram_list_add(const char *key, const char *val) {
         return E_FAILURE;
     }
 
-    // This will overwrite the temp buffer, but it is OK
+    /* This will overwrite the temp buffer, but it is OK */
     if (nvram_list_exist(key, val, LIST_MAGIC) != NULL) {
         return E_SUCCESS;
     }
 
-    // Replace terminating NULL of list with LIST_SEP
+    /* Replace terminating NULL of list with LIST_SEP */
     pos = temp + strlen(temp);
     if (pos != temp) {
         *pos++ = LIST_SEP[0];
@@ -282,7 +179,7 @@ int nvram_list_del(const char *key, const char *val) {
         return E_FAILURE;
     }
 
-    // This will overwrite the temp buffer, but it is OK.
+    /* This will overwrite the temp buffer, but it is OK. */
     if ((pos = nvram_list_exist(key, val, LIST_MAGIC))) {
         while (*pos && *pos != LIST_SEP[0]) {
             *pos++ = LIST_SEP[0];
@@ -301,137 +198,54 @@ char *replace_char(char *key, char oldchar, char newchar)
   return key;
 }
 
-char * read_key(const char *key, const char *func_name, int enable_llm)
+char *read_key(const char *key) 
 {
-    if (!key){
-        PRINT_MSG("NULL get key, func: %s!\n", func_name);
-        return strdup("");
-    }
-
-    if(!func_name){
-        func_name = "nvram_get";
-    }
-
-    // PRINT_MSG("get key: %s, func: %s\n", key, func_name);
-
     FILE *fp;
     size_t bufsize;
-    char KEY_PATH[512];
-    char KEY_NAME[256];
     char value[2049];
+    char KEY_PATH[513];
+    char TMP[257];
 
-    memset(KEY_NAME, 0, sizeof(KEY_NAME));
-    memset(KEY_PATH, 0, sizeof(KEY_PATH));
-    snprintf(KEY_NAME, 255, "%s", key);
-    replace_char(KEY_NAME, '/', '_');
-    snprintf(KEY_PATH, 512, "%s/%s", MOUNT_POINT, KEY_NAME);
-    
-    // 检查连续LLM超时计数，如果达到5次则禁用LLM
-    if (llm_timeout_count >= MAX_LLM_TIMEOUT_COUNT) {
-        fprintf(stderr, "LLM has timed out %d times consecutively, disabling LLM for this call!\n", llm_timeout_count);
-        enable_llm = 0;
-    }
-    
-    if (access(KEY_PATH, F_OK) != 0 && enable_llm){
-        fprintf(stderr, "%s is unknown! try to use LLM for recovery!\n", key);
-        
-        const char *COMMUNICATION_FILE = "/msg_nvram.txt";
-        const char *LOCK_FILE = "/msg_nvram.lock";
-        const int MAX_WAIT_COUNT = 60;
-        int WAIT_COUNT = 0;
-        FILE *fp;
-        
-        while (access(LOCK_FILE, F_OK) == 0) {
-            if (WAIT_COUNT >= MAX_WAIT_COUNT) {
-            fflush(stderr);
-            llm_timeout_count++;
-            fprintf(stderr, "LLM lock file wait timeout! Consecutive timeout count: %d\n", llm_timeout_count);
-            return strdup("");
-        }
-            WAIT_COUNT++;
-            sleep(1);
-        }
-        
-        fp = fopen(LOCK_FILE, "w");
-        if (fp != NULL) {
-            fprintf(fp, "%d", getpid());
-            fclose(fp);
-        }
-        
-        remove(COMMUNICATION_FILE);
-        
-        char MESSAGE[256];
-        snprintf(MESSAGE, sizeof(MESSAGE), "--nvram_function_name %s --key %s", func_name, key);
-        
-        fp = fopen(COMMUNICATION_FILE, "w");
-        if (fp != NULL) {
-            fprintf(fp, "%s", MESSAGE);
-            fclose(fp);
-        }
-        
-        remove(LOCK_FILE);
-        fflush(stderr);
-    }
-
-    // 只有开启LLM的情况下才需要等待
-    if (enable_llm) {
-        // TODO: 超时时间只考虑了非思考模式下的情况，思考模式下的超时时间需要根据实际情况调整
-        int max_attempts = 20;
-        int wait_seconds = 1;
-        int attempts = 0;
-        int found = 0;
-        while (attempts < max_attempts)
-        {
-            if (access(KEY_PATH, F_OK) == 0)
-            {
-                // PRINT_MSG("find key %s file\n", KEY_NAME);
-                found = 1;
-                break;
-            }
-            else
-            {
-                // PRINT_MSG("wait key %s file (attempts: %d/%d)...\n",
-                //           KEY_PATH, attempts + 1, max_attempts);
-                sleep(wait_seconds); // 等待一段时间再检查
-            }
-            attempts++;
-        }
-        
-        // 如果超过最大尝试次数仍未找到，增加超时计数
-        if (!found && attempts >= max_attempts) {
-            llm_timeout_count++;
-            fprintf(stderr, "LLM wait for key file timed out after %d attempts! Consecutive timeout count: %d\n", attempts, llm_timeout_count);
-        }
-    }
-
-    fp = fopen(KEY_PATH, "r");
-    if (fp)
+    if ( key )
     {
-        PRINT_MSG("open %s success!\n", key);
-        bufsize = fread(value, 1, 2048, fp);
-        fclose(fp);
-        if ( bufsize ) {
-            // LLM成功返回结果，重置超时计数
-            value[bufsize] = '\0';
-            llm_timeout_count = 0;
-            return strdup(value);
+        memset(TMP, 0, sizeof(TMP));
+        memset(KEY_PATH, 0, sizeof(KEY_PATH));
+        snprintf(TMP, 0x100u, "%s", key);
+        replace_char(TMP, 47, 95);
+        snprintf(KEY_PATH, 0x200u, "%s%s", MOUNT_POINT, TMP);
+        fflush(stdout);
+        if ( access(KEY_PATH, 0) )
+        {
+            fprintf(stderr, "\x1B[22;31m%s=Unknown\n\x1B[22;00m", key);
+            dump_key(key);
+            fflush(stderr);
         }
-        else {
-            // 文件大小为0，删除该文件
-            unlink(KEY_PATH);
+        fp = fopen(KEY_PATH, "r");
+        if ( fp )
+        {
+            memset(value, 0, sizeof(value));
+            bufsize = fread(value, 1u, 0x800u, fp);
+            fclose(fp);
+            if ( bufsize )
+                return strdup(value);
+            else
+                return strdup("");
+        }
+        else
+        {
             return strdup("");
         }
     }
     else
     {
-        PRINT_MSG("open %s fail!\n", key);
+        fwrite("[nvram-faker] NULL argument\n", 1u, 0x1Cu, stderr);
         return strdup("");
     }
 }
 
-char *nvram_get_internal(const char *key, const char *func_name, int enable_llm) {
-// Some routers pass the key as the second argument, instead of the first.
-// We attempt to fix this directly in assembly for MIPS if the key is NULL.
+char *nvram_get_internal(const char *key, const char *func_name) {
+/* Some routers pass the key as the second argument, instead of the first. */
+/* We attempt to fix this directly in assembly for MIPS if the key is NULL. */
 #if defined(mips)
     if (!key) {
         asm ("move %0, $a1" :"=r"(key));
@@ -441,27 +255,27 @@ char *nvram_get_internal(const char *key, const char *func_name, int enable_llm)
     if (access(MOUNT_POINT, F_OK))
         return 0;
     else
-        return read_key(key, func_name, enable_llm);
+        return read_key(key);
 }
 
 char *nvram_get(const char *key) {
-    return nvram_get_internal(key, "nvram_get", 1);
+    return nvram_get_internal(key, "nvram_get");
 }
 
-char *nvram_safe_get(const char *key, const char *func_name) {
-    char* ret = nvram_get_internal(key, func_name, 1);
+char *nvram_safe_get(const char *key) {
+    char* ret = nvram_get_internal(key, "nvram_safe_get");
     return ret ? ret : strdup("");
 }
 
 char *nvram_default_get(const char *key, const char *val) {
-    char *ret = nvram_get_internal(key, "nvram_default_get", 0);
+    char *ret = nvram_get_internal(key, "nvram_default_get");
 
     if (ret) {
         return ret;
     }
 
     if (val && nvram_set(key, val)) {
-        return val;
+        return strdup(val);
     }
 
     return NULL;
@@ -472,7 +286,7 @@ int nvram_get_buf(const char *key, char *buf, size_t sz, const char *func_name) 
     if (!buf || !sz) {
         return E_FAILURE;
     }
-    val = nvram_get_internal(key, func_name, 1);
+    val = nvram_get_internal(key, func_name);   
     if (!val) {
         return E_FAILURE;
     }
@@ -486,7 +300,7 @@ int nvram_get_int(const char *key, const char *func_name) {
         return E_FAILURE;
     }
 
-    const char *ret = nvram_get_internal(key, func_name, 1);
+    const char *ret = nvram_get_internal(key, func_name);
     if (!ret) {
         return E_FAILURE;
     }
@@ -496,7 +310,6 @@ int nvram_get_int(const char *key, const char *func_name) {
 
 int nvram_getall(char *buf, size_t len) {
     char path[PATH_MAX] = MOUNT_POINT;
-    struct stat path_stat;
     struct dirent *entry;
     size_t pos = 0, ret;
     DIR *dir;
@@ -507,10 +320,7 @@ int nvram_getall(char *buf, size_t len) {
         return E_FAILURE;
     }
 
-    sem_lock();
-
     if (!(dir = opendir(MOUNT_POINT))) {
-        sem_unlock();
         PRINT_MSG("Unable to open directory %s!\n", MOUNT_POINT);
         return E_FAILURE;
     }
@@ -523,15 +333,10 @@ int nvram_getall(char *buf, size_t len) {
         strncpy(path + strlen(MOUNT_POINT), entry->d_name, ARRAY_SIZE(path) - ARRAY_SIZE(MOUNT_POINT) - 1);
         path[PATH_MAX - 1] = '\0';
 
-        stat(path, &path_stat);
-        if (!S_ISREG(path_stat.st_mode)) {
-            continue;
-        }
-
-        // 检查缓冲区空间是否足够存储键
-        size_t key_len = strlen(entry->d_name) + 1; // +1 用于等号
+        /* 检查缓冲区空间是否足够存储键 */
+        size_t key_len = strlen(entry->d_name) + 1; /* +1 用于等号 */
         if (pos + key_len > len) {
-            // 缓冲区空间不足，截断数据
+            /* 缓冲区空间不足，截断数据 */
             PRINT_MSG("Buffer overflow! Truncating data.\n");
             break;
         }
@@ -540,24 +345,22 @@ int nvram_getall(char *buf, size_t len) {
         pos += ret;
 
         if ((f = fopen(path, "rb")) == NULL) {
-            closedir(dir);
-            sem_unlock();
-            PRINT_MSG("Unable to open key: %s!\n", path);
-            return E_FAILURE;
+            /* 如果无法打开，跳过这个条目（可能不是常规文件） */
+            pos -= ret; /* 回退缓冲区位置 */
+            continue;
         }
 
         ret = fread(temp, sizeof(*temp), BUFFER_SIZE, f);
         if (ferror(f)) {
             fclose(f);
             closedir(dir);
-            sem_unlock();
             PRINT_MSG("Unable to read key: %s!\n", path);
             return E_FAILURE;
         }
 
-        // 检查缓冲区空间是否足够存储值
+        /* 检查缓冲区空间是否足够存储值 */
         if (pos + ret + 1 > len) {
-            // 缓冲区空间不足，截断数据
+            /* 缓冲区空间不足，截断数据 */
             PRINT_MSG("Buffer overflow! Truncating data.\n");
             fclose(f);
             break;
@@ -571,7 +374,6 @@ int nvram_getall(char *buf, size_t len) {
     }
 
     closedir(dir);
-    sem_unlock();
     return E_SUCCESS;
 }
 
@@ -584,27 +386,23 @@ int write_key(const char *key, const char *buf)
     PRINT_MSG("set buffer: %s\n", buf);
 
     FILE *fp;
-    size_t bufsize;
     char KEY_PATH[512];
     char KEY_NAME[256];
     memset(KEY_NAME, 0, sizeof(KEY_NAME));
     memset(KEY_PATH, 0, sizeof(KEY_PATH));
     snprintf(KEY_NAME, 255, "%s", key);
     replace_char(KEY_NAME, '/', '_');
-    snprintf(KEY_PATH, 512, "%s/%s", MOUNT_POINT, KEY_NAME);
-    sem_lock();
+    snprintf(KEY_PATH, 512, "%s%s", MOUNT_POINT, KEY_NAME);
     fp = fopen(KEY_PATH, "w");
     if (!fp) {
-        sem_unlock();
         return E_FAILURE;
     }
     fputs(buf, fp);
-    // 如果正在记录默认键，将键写入列表文件
+    /* 如果正在记录默认键，将键写入列表文件 */
     if (recording_defaults && defaults_list_fp) {
         fprintf(defaults_list_fp, "%s\n", key);
     }
     fclose(fp);
-    sem_unlock();
     return E_SUCCESS;
 }
 
@@ -616,29 +414,29 @@ int nvram_set(const char *key, const char *val) {
 }
 
 int nvram_set_int(const char *key, const int val) {
-    char charval[512]; // [sp+18h] [+18h] BYREF
+    char charval[512]; /* [sp+18h] [+18h] BYREF */
     snprintf(charval, 512, "%d", val);
     return nvram_set(key, charval);
 }
 
 int nvram_set_default(void) {
-    // 在qemu-user环境中，子进程间隔离，使用文件标记避免重复初始化
+    /* 在qemu-user环境中，子进程间隔离，使用文件标记避免重复初始化 */
     const char *init_marker = MOUNT_POINT ".defaults_loaded";
     const char *defaults_list = MOUNT_POINT ".defaults_list";
     
-    // 检查初始化标记文件是否存在
+    /* 检查初始化标记文件是否存在 */
     if (!access(init_marker, F_OK)) {
         PRINT_MSG("Default values already loaded, skipping...\n");
         return 1;
     }
     
-    // 打开默认值列表文件，用于记录所有设置的键
+    /* 打开默认值列表文件，用于记录所有设置的键 */
     defaults_list_fp = fopen(defaults_list, "w");
     if (!defaults_list_fp) {
         PRINT_MSG("Warning: Failed to create defaults list file %s!\n", defaults_list);
     }
     
-    // 开启记录默认键
+    /* 开启记录默认键 */
     recording_defaults = 1;
     
     int ret = nvram_set_default_builtin();
@@ -665,17 +463,17 @@ int nvram_set_default(void) {
 #undef NATIVE
 #undef TABLE
     
-    // 关闭记录默认键
+    /* 关闭记录默认键 */
     recording_defaults = 0;
     
-    // 关闭默认值列表文件
+    /* 关闭默认值列表文件 */
     if (defaults_list_fp) {
         fclose(defaults_list_fp);
         defaults_list_fp = NULL;
         PRINT_MSG("Created defaults list file: %s\n", defaults_list);
     }
     
-    // 创建初始化标记文件
+    /* 创建初始化标记文件 */
     FILE *marker_fp = fopen(init_marker, "w");
     if (marker_fp) {
         fclose(marker_fp);
@@ -737,13 +535,10 @@ int nvram_unset(const char *key) {
 
     strncat(path, key, ARRAY_SIZE(path) - ARRAY_SIZE(MOUNT_POINT) - 1);
 
-    sem_lock();
     if (unlink(path) == -1 && errno != ENOENT) {
-        sem_unlock();
         PRINT_MSG("Unable to unlink %s!\n", path);
         return E_FAILURE;
     }
-    sem_unlock();
     return E_SUCCESS;
 }
 
@@ -779,14 +574,12 @@ int nvram_invmatch(const char *key, const char *val, const char *func_name) {
 }
 
 int nvram_commit(void) {
-    sem_lock();
     sync();
-    sem_unlock();
 
     return E_SUCCESS;
 }
 
-// 仅删除nvram_set_default中设置的值
+/* 仅删除nvram_set_default中设置的值 */
 int nvram_clear_defaults(void) {
     const char *defaults_list = MOUNT_POINT ".defaults_list";
     char key[512];
@@ -794,33 +587,30 @@ int nvram_clear_defaults(void) {
     
     PRINT_MSG("Clearing only default NVRAM values...\n");
     
-    // 检查默认值列表文件是否存在
+    /* 检查默认值列表文件是否存在 */
     if (access(defaults_list, R_OK)) {
         PRINT_MSG("Defaults list file %s not found, nothing to clear!\n", defaults_list);
         return E_SUCCESS;
     }
     
-    sem_lock();
-    
     fp = fopen(defaults_list, "r");
     if (!fp) {
-        sem_unlock();
         PRINT_MSG("Failed to open defaults list file %s!\n", defaults_list);
         return E_FAILURE;
     }
     
-    // 遍历列表文件，删除每个键
+    /* 遍历列表文件，删除每个键 */
     while (fgets(key, sizeof(key), fp)) {
-        // 去除换行符
+        /* 去除换行符 */
         char *newline = strchr(key, '\n');
         if (newline) {
             *newline = '\0';
         }
         
-        // 删除键
+        /* 删除键 */
         if (strlen(key) > 0) {
             PRINT_MSG("Removing default key: %s\n", key);
-            // 直接执行删除操作，而不是调用 nvram_unset 函数，避免死锁
+            /* 直接执行删除操作，而不是调用 nvram_unset 函数，避免死锁 */
             char path[PATH_MAX] = MOUNT_POINT;
             strncat(path, key, ARRAY_SIZE(path) - ARRAY_SIZE(MOUNT_POINT) - 1);
             if (unlink(path) == -1 && errno != ENOENT) {
@@ -831,15 +621,33 @@ int nvram_clear_defaults(void) {
     
     fclose(fp);
     
-    // 删除列表文件和初始化标记
+    /* 删除列表文件和初始化标记 */
     unlink(defaults_list);
     unlink(MOUNT_POINT ".defaults_loaded");
-    
-    sem_unlock();
     
     PRINT_MSG("Default values cleared successfully!\n");
     return E_SUCCESS;
 }
 
-// Hack to use static variables in shared library
+/* DIR-615I2, DIR-615I3, DIR-825C1 patch */
+int VCTGetPortAutoNegSetting(char *a1, int a2){
+    PRINT_MSG("%s\n", "Dealing wth ioctl ...");
+    return 0;
+}
+
+/* netgear 'Rxxxx' series patch to prevent infinite loop in httpd */
+int agApi_fwGetFirstTriggerConf(char *a1)
+{
+    PRINT_MSG("%s\n", "agApi_fwGetFirstTriggerConf called!");
+    return 1;
+}
+
+/* netgear 'Rxxxx' series patch to prevent infinite loop in httpd */
+int agApi_fwGetNextTriggerConf(char *a1)
+{
+    PRINT_MSG("%s\n", "agApi_fwGetNextTriggerConf called!");
+    return 1;
+}
+
+/* Hack to use static variables in shared library */
 #include "alias.c"
